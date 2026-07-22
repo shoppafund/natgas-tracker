@@ -242,54 +242,68 @@ let dataSource = "none";
 let editMode   = false;
 let activeTab  = "dashboard";
 
+// CME month codes in calendar order — F=Jan .. Z=Dec.
+const NG_MONTH_ORDER = {F:1,G:2,H:3,J:4,K:5,M:6,N:7,Q:8,U:9,V:10,X:11,Z:12};
+
 function getContractKeys(entry) {
   if (!entry || !entry.contracts) return [];
-  return Object.keys(entry.contracts).sort();
+  // Sort by (year, month), never alphabetically. A plain .sort() happens to
+  // be right while the window sits inside one year — today's Q,U,V,X,Z is
+  // correct by luck — but puts NGF27 ahead of NGV26 the moment the window
+  // crosses a year boundary, which silently inverts the front spread and
+  // flips every contango/backwardation read. The Python fetchers hit this
+  // exact bug and were fixed on 2026-07-16; the page was never updated.
+  return Object.keys(entry.contracts).sort((a, b) => {
+    const ma = /^NG([FGHJKMNQUVXZ])(\d{2})$/.exec(a);
+    const mb = /^NG([FGHJKMNQUVXZ])(\d{2})$/.exec(b);
+    if (!ma || !mb) return a.localeCompare(b);
+    return (+ma[2] - +mb[2]) || (NG_MONTH_ORDER[ma[1]] - NG_MONTH_ORDER[mb[1]]);
+  });
+}
+
+// Gist written every 30 min by /opt/shoppa/natgas/natgas_fetcher_server.py
+// on the VPS. This is the live feed — the embedded blob above it is only a
+// last-resort fallback.
+const GIST_URL = "https://gist.githubusercontent.com/shoppafund/34e4ea29b652a2e3108a9a970073c35f/raw/natgas_data.json";
+
+function applyData(d, source, note) {
+  history    = d.history    || [];
+  current    = d.currentEntry || (history.length ? history[history.length - 1] : null);
+  CONTRACTS  = d.contractInfo?.contracts || [];
+  LABELS     = d.contractInfo?.labels    || {};
+  dataSource = source;
+  console.log("[NG] " + note);
 }
 
 async function loadData() {
-  // 1. Try embedded data (injected by natgas_fetcher.py)
-  if (window.__NG_DATA__) {
-    const d = window.__NG_DATA__;
-    history    = d.history    || [];
-    current    = d.currentEntry || (history.length ? history[history.length - 1] : null);
-    CONTRACTS  = d.contractInfo?.contracts || [];
-    LABELS     = d.contractInfo?.labels    || {};
-    dataSource = "json";
-    console.log("[NG] Loaded from embedded __NG_DATA__");
-    return;
-  }
+  // Order matters. This used to check the embedded blob FIRST — and since
+  // the blob is always present, the gist branch was dead code. The page
+  // therefore showed whatever data was baked in at build time, which is
+  // how it sat on April prices until late July without complaining.
 
-  // 2. Try natgas_data.json in same folder
+  // 1. Live gist (VPS fetcher publishes here)
+  try {
+    const r = await fetch(GIST_URL + "?t=" + Date.now());
+    if (r.ok) {
+      applyData(await r.json(), "gist", "Loaded from Gist (live)");
+      return;
+    }
+  } catch(e) {}
+
+  // 2. natgas_data.json beside the file (local/dev use)
   try {
     const r = await fetch("natgas_data.json?t=" + Date.now());
     if (r.ok) {
-      const d = await r.json();
-      history    = d.history    || [];
-      current    = d.currentEntry || (history.length ? history[history.length - 1] : null);
-      CONTRACTS  = d.contractInfo?.contracts || [];
-      LABELS     = d.contractInfo?.labels    || {};
-      dataSource = "json";
-      console.log("[NG] Loaded from natgas_data.json");
+      applyData(await r.json(), "json", "Loaded from natgas_data.json");
       return;
     }
   } catch(e) {}
 
-  // 3. Try GitHub Gist (cloud fallback)
-  try {
-    const GIST_URL = "https://gist.githubusercontent.com/shoppafund/natgas_data.json/raw/natgas_data.json";
-    const r = await fetch(GIST_URL + "?t=" + Date.now());
-    if (r.ok) {
-      const d = await r.json();
-      history    = d.history    || [];
-      current    = d.currentEntry || (history.length ? history[history.length - 1] : null);
-      CONTRACTS  = d.contractInfo?.contracts || [];
-      LABELS     = d.contractInfo?.labels    || {};
-      dataSource = "gist";
-      console.log("[NG] Loaded from Gist");
-      return;
-    }
-  } catch(e) {}
+  // 3. Embedded snapshot — stale by definition, flagged in the UI
+  if (window.__NG_DATA__) {
+    applyData(window.__NG_DATA__, "embedded", "Loaded from embedded __NG_DATA__ (FALLBACK — may be stale)");
+    return;
+  }
 
   // 4. LocalStorage fallback
   try {
@@ -523,12 +537,32 @@ function render() {
   // Source badge
   const badgeEl = document.getElementById("source-badge");
   const badgeMap = {
-    json:  ["#ff9500", "#2c1a00", "⚡ IBKR · LOCAL FILE"],
-    gist:  ["#5ac8fa", "#001a2c", "☁ CLOUD · GITHUB GIST"],
-    local: ["#bf5af2", "#1a0030", "💾 MANUAL ENTRY"],
-    none:  ["#545458", "#2c2c2e", "NO DATA"]
+    json:     ["#ff9500", "#2c1a00", "⚡ IBKR · LOCAL FILE"],
+    gist:     ["#5ac8fa", "#001a2c", "☁ CLOUD · GITHUB GIST"],
+    embedded: ["#ff9500", "#2c1a00", "⚠ EMBEDDED FALLBACK"],
+    local:    ["#bf5af2", "#1a0030", "💾 MANUAL ENTRY"],
+    none:     ["#545458", "#2c2c2e", "NO DATA"]
   };
-  const [bg, fg, text] = badgeMap[dataSource] || badgeMap.none;
+  let [bg, fg, text] = badgeMap[dataSource] || badgeMap.none;
+
+  // Staleness guard. This dashboard sat on April prices from 2026-04-13 to
+  // 2026-07-22 while still looking perfectly healthy, because nothing on
+  // the page ever showed how old the data was. Age is now always visible,
+  // and anything past a long weekend goes red.
+  const latest = (history.length ? history[history.length - 1].date : null) || (current && current.date);
+  let ageDays = null;   // hoisted — the regime banner's date row reads it too
+  if (latest) {
+    ageDays = Math.floor((Date.now() - new Date(latest + "T00:00:00Z").getTime()) / 86400000);
+    if (ageDays >= 4) {
+      bg = "#ff3b30"; fg = "#2c0000";
+      text = `🚨 STALE · ${ageDays}d OLD (${latest})`;
+    } else if (ageDays >= 1) {
+      text += ` · ${ageDays}d old`;
+    } else {
+      text += " · today";
+    }
+    badgeEl.title = `Latest data point: ${latest}`;
+  }
   badgeEl.style.background = bg; badgeEl.style.color = fg; badgeEl.textContent = text;
 
   if (!current) { renderEmpty(); renderLogArea(); return; }
@@ -572,6 +606,20 @@ function render() {
   const ltLabel = isLTBack ? "🚨 LT BACKWARDATION" : "✓ LT CONTANGO";
   const stMeta  = isSTBack ? `Front spread: ${fs !== null ? (fs>0?"+":"")+fs.toFixed(4) : "—"} · Streak: ${consec}d` : `Front spread: ${fs !== null ? (fs>0?"+":"")+fs.toFixed(4) : "—"} · Streak: ${contagoStreak}d`;
   const ltMeta  = `Full curve: ${slope >= 0 ? "+" : ""}${slope.toFixed(4)} · ${isLTBack ? "Roll earns" : "Decay active"}`;
+  // Freshness strip. The whole reason this dashboard could sit on April
+  // prices until late July is that no date was ever shown next to the
+  // reading, so a stale curve looked identical to a live one.
+  const stale = ageDays === null || ageDays >= 4;
+  const aging = !stale && ageDays >= 1;
+  const freshColor  = stale ? "#ff3b30" : aging ? "#ff9500" : "#30d158";
+  const freshBg     = stale ? "rgba(255,59,48,0.12)"  : aging ? "rgba(255,149,0,0.10)"  : "rgba(48,209,88,0.08)";
+  const freshBorder = stale ? "rgba(255,59,48,0.45)"  : aging ? "rgba(255,149,0,0.35)"  : "rgba(48,209,88,0.3)";
+  const freshLabel  =
+      ageDays === null ? "NO DATE"
+    : ageDays >= 4     ? `🚨 STALE — ${ageDays} DAYS OLD`
+    : ageDays === 0    ? "● LIVE — TODAY"
+    : `${ageDays}d old`;
+
   rb.style.cssText = "border-radius:8px;margin-bottom:12px;overflow:hidden;width:100%;box-sizing:border-box";
   rb.innerHTML = `
     <div style="width:100%;box-sizing:border-box;background:rgba(${isSTBack?"255,45,85":"48,209,88"},0.12);border:1px solid rgba(${isSTBack?"255,45,85":"48,209,88"},0.4);padding:10px 20px;display:flex;justify-content:space-between;align-items:center;gap:8px">
@@ -593,6 +641,10 @@ function render() {
         </div>
       </div>
       <div style="font-size:10px;color:${ltColor};font-weight:700;text-transform:uppercase">LONG TERM</div>
+    </div>
+    <div style="width:100%;box-sizing:border-box;background:${freshBg};border:1px solid ${freshBorder};border-top:none;padding:8px 20px;display:flex;justify-content:space-between;align-items:center;gap:8px">
+      <span style="font-size:12px;font-weight:600;color:#e0e0e4">${latest || "—"} • ${history.length} entries</span>
+      <span style="font-size:11px;font-weight:700;color:${freshColor};text-transform:uppercase;letter-spacing:0.04em">${freshLabel}</span>
     </div>`;
 
   // BOIL signal banner
