@@ -62,6 +62,18 @@
     background: rgba(48, 209, 88, 0.15); color: #30d158;
     border: 1px solid rgba(48, 209, 88, 0.45); box-shadow: 0 0 10px rgba(48, 209, 88, 0.2);
   }
+  /* The badges drop under the title when they do not fit beside it */
+  .shoppa-header-inner { flex-wrap: wrap; }
+  .shoppa-left { flex-shrink: 0; max-width: 100%; }
+  .shoppa-right { margin-left: auto; }
+  @media (max-width: 720px) {
+    .shoppa-left { flex-shrink: 1; }
+    .shoppa-title { white-space: normal; }
+    .shoppa-right { margin-left: 0; flex-wrap: wrap; flex-shrink: 1; }
+    .ts-state-badge { margin-left: 0 !important; }
+    .metrics { flex-wrap: wrap; }
+    .metrics .metric { flex: 1 1 calc(50% - 12px); min-width: 130px; }
+  }
   .tabs { display: flex; gap: 8px; justify-content: flex-end; }
   .tab {
     padding: 7px 16px; font-size: 11px; font-weight: 700; text-transform: uppercase;
@@ -493,8 +505,8 @@ function calcBoilScore(entry) {
     {
       label: "Short-Term Structure",
       green: isSTBack,
-      greenText: "Backwardation — front > 2nd month",
-      redText: "Contango — front < 2nd month",
+      greenText: isSTBack ? "Backwardation — front > 2nd month" : "Not in backwardation now",
+      redText: isSTBack ? "Not in contango now" : "Contango — front < 2nd month",
       help: isSTBack
         ? "Supply is tight NOW. Monthly rolls earn money for BOIL."
         : "Each monthly roll costs money. BOIL bleeds value over time.",
@@ -503,8 +515,8 @@ function calcBoilScore(entry) {
     {
       label: "Long-Term Structure",
       green: isLTBack,
-      greenText: "Backwardation — full curve inverted",
-      redText: "Contango — full curve slopes up",
+      greenText: isLTBack ? "Backwardation — full curve inverted" : "Not in backwardation now",
+      redText: isLTBack ? "Not in contango now" : "Contango — full curve slopes up",
       help: isLTBack
         ? "Persistent supply tightness across all months. Strongest BOIL tailwind."
         : "Persistent contango — BOIL underperforms NatGas price significantly.",
@@ -513,8 +525,8 @@ function calcBoilScore(entry) {
     {
       label: "Roll Yield",
       green: rollYield > 0,
-      greenText: `${rollYield > 0 ? "Positive: +" : "Negative: "}${rollYield.toFixed(1)}% annualised`,
-      redText: `${rollYield > 0 ? "Positive: +" : "Negative: "}${rollYield.toFixed(1)}% annualised`,
+      greenText: rollYield > 0 ? `Positive: +${rollYield.toFixed(1)}% annualised` : "Not positive now",
+      redText: rollYield > 0 ? "Not negative now" : `Negative: ${rollYield.toFixed(1)}% annualised`,
       help: rollYield > 0
         ? "Monthly rolls EARN money. BOIL has a structural tailwind."
         : `BOIL loses ~${Math.abs(rollYield / 12).toFixed(1)}%/month just from roll costs.`,
@@ -523,8 +535,8 @@ function calcBoilScore(entry) {
     {
       label: "Spread Magnitude",
       green: fs !== null && fs > 0.05,
-      greenText: `Wide backwardation: ${fs !== null ? (fs > 0 ? "+" : "") + fs.toFixed(4) : "—"}`,
-      redText: `${fs !== null && fs < -0.10 ? "Deep" : "Moderate"} contango: ${fs !== null ? fs.toFixed(4) : "—"}`,
+      greenText: fs !== null && fs > 0.05 ? `Wide backwardation: +${fs.toFixed(4)}` : "Not wide backwardation now",
+      redText: fs === null ? "—" : fs > 0.05 ? "Not contango now" : fs > 0 ? `Narrow backwardation: +${fs.toFixed(4)}` : `${fs < -0.10 ? "Deep" : "Moderate"} contango: ${fs.toFixed(4)}`,
       help: fs !== null && fs > 0.05
         ? "Strong supply-demand imbalance favoring BOIL."
         : (fs !== null && fs < -0.10 ? "Severe roll decay — BOIL loses 2-5%/month from rolls alone." : "Mild contango — manageable but not ideal for BOIL."),
@@ -533,8 +545,8 @@ function calcBoilScore(entry) {
     {
       label: "Trend Confirmation",
       green: consec >= 2,
-      greenText: `${consec}+ days consecutive backwardation`,
-      redText: "No sustained backwardation streak",
+      greenText: consec >= 2 ? `${consec} days consecutive backwardation` : "No streak of 2 or more days now",
+      redText: consec >= 2 ? "Not the case now" : "No sustained backwardation streak",
       help: consec >= 2
         ? "Sustained backwardation — not a 1-day spike. More reliable signal."
         : "No consecutive backwardation days. Structure could flip any time.",
@@ -1057,12 +1069,13 @@ function resetAll() {
 }
 
 function exportCSV() {
-  const keys = CONTRACTS.length > 0 ? CONTRACTS : (current ? getContractKeys(current) : []);
+  // Every contract in the history, in expiry order, so each row carries its own prices.
+  const keys = getContractKeys({ contracts: Object.assign({}, ...history.map(r => r.contracts)) });
   const h    = ["Date", ...keys.map(k => LABELS[k] || k), "FrontSpread", "Structure", "RollYield"];
   const rows = history.map(r => {
     const fs = getFrontSpread(r);
     const ry = getRollYield(r);
-    return [r.date, ...keys.map(k => (r.contracts?.[k] || 0).toFixed(4)),
+    return [r.date, ...keys.map(k => r.contracts?.[k] > 0 ? r.contracts[k].toFixed(4) : ""),
       fs !== null ? fs.toFixed(4) : "",
       r.structure || (fs !== null && fs > 0 ? "backwardation" : "contango"),
       ry.toFixed(2) + "%"];
