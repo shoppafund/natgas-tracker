@@ -328,6 +328,54 @@ function saveToLocal() {
 }
 
 // ============================================================
+// Trading days, same rules as shared/market_days.py on the server, no yearly upkeep
+// ============================================================
+const DAY = 86400000;
+const isoDay = t => new Date(t).toISOString().slice(0, 10);
+const _hol = {};
+function holidays(y) {
+  if (_hol[y]) return _hol[y];
+  const at = (m, d) => Date.UTC(y, m - 1, d), wd = t => new Date(t).getUTCDay();
+  const nth = (m, w, n) => { const f = at(m, 1); return f + ((w - wd(f) + 7) % 7 + 7 * (n - 1)) * DAY; };
+  const lastMon = m => { const l = at(m + 1, 1) - DAY; return l - ((wd(l) + 6) % 7) * DAY; };
+  const obs = t => wd(t) === 6 ? t - DAY : wd(t) === 0 ? t + DAY : t;
+  const q = Math.floor, a = y % 19, b = q(y / 100), c = y % 100, e = b % 4, g = q((b - q((b + 8) / 25) + 1) / 3);
+  const h = (19 * a + b - q(b / 4) - g + 15) % 30, l = (32 + 2 * e + 2 * q(c / 4) - h - c % 4) % 7;
+  const m = q((a + 11 * h + 22 * l) / 451), z = h + l - 7 * m + 114;
+  const days = [nth(1, 1, 3), nth(2, 1, 3), at(q(z / 31), z % 31 + 1) - 2 * DAY, lastMon(5), nth(9, 1, 1), nth(11, 4, 4),
+                obs(at(6, 19)), obs(at(7, 4)), obs(at(12, 25))];
+  if (wd(at(1, 1)) !== 6) days.push(obs(at(1, 1)));
+  return _hol[y] = new Set(days.map(isoDay));
+}
+function isSession(d) {
+  const w = new Date(d + "T00:00:00Z").getUTCDay();
+  return w > 0 && w < 6 && !holidays(+d.slice(0, 4)).has(d);
+}
+function nyNow() {
+  const p = {};
+  new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", hourCycle: "h23", year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit" }).formatToParts(new Date()).forEach(x => p[x.type] = x.value);
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: +p.hour };
+}
+// Finished trading days after the date given. Today counts from 17:00 New York time.
+function sessionsMissed(d) {
+  const now = nyNow(); let n = 0;
+  for (let t = Date.parse(d) + DAY; isoDay(t) <= now.date; t += DAY)
+    if (isSession(isoDay(t)) && (isoDay(t) < now.date || now.hour >= 17)) n++;
+  return n;
+}
+// Same rows, plus an empty one for each trading day without data, so the charts show a break there.
+function withGaps(rows) {
+  const out = [];
+  rows.forEach((r, i) => {
+    if (i) for (let t = Date.parse(rows[i - 1].date) + DAY; isoDay(t) < r.date; t += DAY)
+      if (isSession(isoDay(t))) out.push({ date: isoDay(t), empty: true });
+    out.push(r);
+  });
+  return out;
+}
+
+// ============================================================
 // Core calculations
 // ============================================================
 function getFrontSpread(entry) {
@@ -377,13 +425,14 @@ function getCurveSlope(entry) {
 }
 
 function getRollYield(entry) {
-  if (typeof entry?.rollYield === "number") return entry.rollYield;
+  // Worked out here from the prices: positive = backwardation earns, as the help text says.
+  // The stored rollYield has the opposite sign (positive = contango), so it is not used.
   const keys = getContractKeys(entry);
   if (!entry || keys.length < 2) return 0;
   const f = entry.contracts[keys[0]] || 0;
   const b = entry.contracts[keys[1]] || 0;
   if (f <= 0) return 0;
-  return ((b - f) / f * 100 * 12);
+  return ((f - b) / f * (365 / 30) * 100);
 }
 
 function countConsecutiveBack() {
@@ -464,8 +513,8 @@ function calcBoilScore(entry) {
     {
       label: "Roll Yield",
       green: rollYield > 0,
-      greenText: `Positive: +${rollYield.toFixed(1)}% annualised`,
-      redText: `Negative: ${rollYield.toFixed(1)}% annualised`,
+      greenText: `${rollYield > 0 ? "Positive: +" : "Negative: "}${rollYield.toFixed(1)}% annualised`,
+      redText: `${rollYield > 0 ? "Positive: +" : "Negative: "}${rollYield.toFixed(1)}% annualised`,
       help: rollYield > 0
         ? "Monthly rolls EARN money. BOIL has a structural tailwind."
         : `BOIL loses ~${Math.abs(rollYield / 12).toFixed(1)}%/month just from roll costs.`,
@@ -548,18 +597,20 @@ function render() {
   // Staleness guard. This dashboard sat on April prices from 2026-04-13 to
   // 2026-07-22 while still looking perfectly healthy, because nothing on
   // the page ever showed how old the data was. Age is now always visible,
-  // and anything past a long weekend goes red.
+  // and two or more missed trading days go red.
   const latest = (history.length ? history[history.length - 1].date : null) || (current && current.date);
-  let ageDays = null;   // hoisted — the regime banner's date row reads it too
+  let missed = null;   // trading days without data. The regime banner's date row reads it too
+  const isToday = latest === nyNow().date;
+  const behind = n => `${n} TRADING DAY${n === 1 ? "" : "S"} BEHIND`;
   if (latest) {
-    ageDays = Math.floor((Date.now() - new Date(latest + "T00:00:00Z").getTime()) / 86400000);
-    if (ageDays >= 4) {
+    missed = sessionsMissed(latest);
+    if (missed >= 2) {
       bg = "#ff3b30"; fg = "#2c0000";
-      text = `🚨 STALE · ${ageDays}d OLD (${latest})`;
-    } else if (ageDays >= 1) {
-      text += ` · ${ageDays}d old`;
+      text = `🚨 STALE · ${behind(missed)} (${latest})`;
+    } else if (missed === 1) {
+      text += ` · ${behind(1)}`;
     } else {
-      text += " · today";
+      text += isToday ? " · today" : " · last session";
     }
     badgeEl.title = `Latest data point: ${latest}`;
   }
@@ -609,16 +660,17 @@ function render() {
   // Freshness strip. The whole reason this dashboard could sit on April
   // prices until late July is that no date was ever shown next to the
   // reading, so a stale curve looked identical to a live one.
-  const stale = ageDays === null || ageDays >= 4;
-  const aging = !stale && ageDays >= 1;
+  const stale = missed === null || missed >= 2;
+  const aging = !stale && missed === 1;
   const freshColor  = stale ? "#ff3b30" : aging ? "#ff9500" : "#30d158";
   const freshBg     = stale ? "rgba(255,59,48,0.12)"  : aging ? "rgba(255,149,0,0.10)"  : "rgba(48,209,88,0.08)";
   const freshBorder = stale ? "rgba(255,59,48,0.45)"  : aging ? "rgba(255,149,0,0.35)"  : "rgba(48,209,88,0.3)";
   const freshLabel  =
-      ageDays === null ? "NO DATE"
-    : ageDays >= 4     ? `🚨 STALE — ${ageDays} DAYS OLD`
-    : ageDays === 0    ? "● LIVE — TODAY"
-    : `${ageDays}d old`;
+      missed === null ? "NO DATE"
+    : missed >= 2     ? `🚨 STALE, ${behind(missed)}`
+    : missed === 1    ? behind(1)
+    : isToday         ? "● LIVE — TODAY"
+    : "LAST SESSION";
 
   rb.style.cssText = "border-radius:8px;margin-bottom:12px;overflow:hidden;width:100%;box-sizing:border-box";
   rb.innerHTML = `
@@ -886,10 +938,12 @@ function renderHistory() {
     ? CONTRACTS.filter(k => history.some(h => h.contracts?.[k] > 0))
     : getContractKeys(current);
 
-  const dates   = history.map(h => h.date.slice(5));
-  const fsArr   = history.map(h => getFrontSpread(h) || 0);
-  const ryArr   = history.map(h => getRollYield(h));
-  const fvArr   = history.map(h => {
+  const days    = withGaps(history);
+  const dates   = days.map(h => h.date.slice(5));
+  const fsArr   = days.map(h => h.empty ? null : getFrontSpread(h) || 0);
+  const ryArr   = days.map(h => h.empty ? null : getRollYield(h));
+  const fvArr   = days.map(h => {
+    if (h.empty) return null;
     const k = getContractKeys(h);
     return k.length ? (h.contracts[k[0]] || 0) : 0;
   });
