@@ -656,7 +656,7 @@ function render() {
   const stLabel = isSTBack ? "🚨 ST BACKWARDATION" : "✓ ST CONTANGO";
   const ltLabel = isLTBack ? "🚨 LT BACKWARDATION" : "✓ LT CONTANGO";
   const stMeta  = isSTBack ? `Front spread: ${fs !== null ? (fs>0?"+":"")+fs.toFixed(4) : "—"} · Streak: ${consec}d` : `Front spread: ${fs !== null ? (fs>0?"+":"")+fs.toFixed(4) : "—"} · Streak: ${contagoStreak}d`;
-  const ltMeta  = `Full curve: ${slope >= 0 ? "+" : ""}${slope.toFixed(4)} · ${isLTBack ? "Roll earns" : "Decay active"}`;
+  const ltMeta  = `Full curve: ${ltSpread >= 0 ? "+" : ""}${ltSpread.toFixed(4)} · ${isLTBack ? "Roll earns" : "Decay active"}`;
   // Freshness strip. The whole reason this dashboard could sit on April
   // prices until late July is that no date was ever shown next to the
   // reading, so a stale curve looked identical to a live one.
